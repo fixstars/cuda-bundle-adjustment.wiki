@@ -2,7 +2,8 @@
 
 ## Introduction
 This page describes how to incorporate [cuda-bundle-adjustment]() into [ORB-SLAM2](https://github.com/raulmur/ORB_SLAM2).  
-We try to replace `g2o::SparseOptimizer` with `cuba::CudaBundleAdjustment` in `Optimizer::BundleAdjustment()`.
+We try to replace `g2o::SparseOptimizer` with `cuba::CudaBundleAdjustment` in `Optimizer::BundleAdjustment()`.  
+A patch file containing all fixes is provided [here](https://raw.githubusercontent.com/wiki/fixstars/cuda-bundle-adjustment/docker/cuba.patch).
 
 ## Environment
 We have confirmed operation in the following environment.
