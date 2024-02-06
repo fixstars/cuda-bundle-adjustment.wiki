@@ -4,16 +4,33 @@
 This page describes how to incorporate [cuda-bundle-adjustment]() into [ORB-SLAM2](https://github.com/raulmur/ORB_SLAM2).  
 We try to replace `g2o::SparseOptimizer` with `cuba::CudaBundleAdjustment` in `Optimizer::BundleAdjustment()`.
 
+## Environment
+We have confirmed operation in the following environment.
+
+|Package Name|Version|
+|---|---|
+|Ubuntu|16.04|
+|gcc/g++|7.5|
+|CUDA Toolkit|11.0.3|
+|Eigen|3.2.0|
+|OpenCV|3.4.20|
+|Pangolin|0.5|
+|cuda-bundle-adjustment|2.1.1|
+
+**note**:  
+ORB-SLAM2 has stopped being updated for several years, so we have to choose old versions as some dependent libraries. This makes building the environment difficult.  
+As a reference, we provide the [Dockerfile](https://raw.githubusercontent.com/wiki/fixstars/cuda-bundle-adjustment/docker/Dockerfile) for the environment listed above.
+
 ## Install cuda-bundle-adjustment
 
-First, build and install `cuda-bundle-adjustment`. We choose `ORB_SLAM2/Thirdparty` as install directory, so set `CMAKE_INSTALL_PREFIX` to `{YOUR_ORB_SLAM2_DIR}/Thirdparty/cuda-bundle-adjustment`.
+First, build and install `cuda-bundle-adjustment`. We need to build the shared library, so set `BUILD_SHARED_LIB` to `ON`. We choose `ORB_SLAM2/Thirdparty` as install directory, so set `CMAKE_INSTALL_PREFIX` to `{YOUR_ORB_SLAM2_DIR}/Thirdparty/cuda-bundle-adjustment`.
 
 ```
 $ git clone https://github.com/fixstars/cuda-bundle-adjustment.git
 $ cd cuda-bundle-adjustment
 $ mkdir build
 $ cd build
-$ cmake .. -DCMAKE_INSTALL_PREFIX={YOUR_ORB_SLAM2_DIR}/Thirdparty/cuda-bundle-adjustment
+$ cmake .. -DBUILD_SHARED_LIB=ON -DCMAKE_INSTALL_PREFIX={YOUR_ORB_SLAM2_DIR}/Thirdparty/cuda-bundle-adjustment
 ```
 
 Then, build and install.
@@ -33,7 +50,7 @@ Edit `ORB_SLAM2/CMakeLists.txt` as follows. Here, we focus on only `stereo_kitti
  find_package(Eigen3 3.1.0 REQUIRED)
  find_package(Pangolin REQUIRED)
 +find_package(CUDA REQUIRED)
-
+ 
  include_directories(
  ${PROJECT_SOURCE_DIR}
  ${PROJECT_SOURCE_DIR}/include
@@ -41,22 +58,19 @@ Edit `ORB_SLAM2/CMakeLists.txt` as follows. Here, we focus on only `stereo_kitti
  ${Pangolin_INCLUDE_DIRS}
 +${PROJECT_SOURCE_DIR}/Thirdparty/cuda-bundle-adjustment/include
  )
-
- link_directories(${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib)
- link_directories(${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib)
+ 
 +link_directories(${PROJECT_SOURCE_DIR}/Thirdparty/cuda-bundle-adjustment/lib)
 
- target_link_libraries(${PROJECT_NAME}
- ${OpenCV_LIBS}
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/lib)
+ 
+ add_library(${PROJECT_NAME} SHARED
  ${EIGEN3_LIBS}
  ${Pangolin_LIBRARIES}
- DBoW2
- g2o
+ ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
+ ${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
 +cuda_bundle_adjustment
-+${CUDA_cusparse_LIBRARY}
-+${CUDA_cusolver_LIBRARY}
  )
-
+ 
 -add_executable(stereo_kitti
 +cuda_add_executable(stereo_kitti
  Examples/Stereo/stereo_kitti.cc)
