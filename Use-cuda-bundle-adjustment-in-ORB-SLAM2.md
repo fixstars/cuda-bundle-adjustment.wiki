@@ -98,6 +98,8 @@ Then, edit the part of creating optimizer as follows.
 -g2o::BlockSolver_6_3 * solver_ptr = new g2o::BlockSolver_6_3(linearSolver);
 -g2o::OptimizationAlgorithmLevenberg* solver = new g2o::OptimizationAlgorithmLevenberg(solver_ptr);
 -optimizer.setAlgorithm(solver);
+-if(pbStopFlag)
+-    optimizer.setForceStopFlag(pbStopFlag);
 
 +auto optimizer = cuba::CudaBundleAdjustment::create();
 
@@ -123,6 +125,20 @@ If optimization is called multiple times in one sequence, we can reuse optimizer
 +	optimizer = cuba::CudaBundleAdjustment::create();
 ```
 
+## Create Camera Parameters
+
+In `cuba::CudaBundleAdjustment`, the camera parameters are associated with each of the pose vertices. We assume the obserbations are done by a single camera and the camera parameters don't change during SLAM. So we create the camera parameters from the first keyframe.
+
+```diff
++// Create camera parameters
++cuba::CameraParams camera;
++camera.fx = vpKFs[0]->fx;
++camera.fy = vpKFs[0]->fy;
++camera.cx = vpKFs[0]->cx;
++camera.cy = vpKFs[0]->cy;
++camera.bf = vpKFs[0]->mbf;
+```
+
 ## Add Vertices
 
 Edit the part of adding pose vertices into the optimizer as follows. Each pose vertex is represented by `cuba::PoseVertex` and added in the optimizer by `addPoseVertex()`.
@@ -137,7 +153,7 @@ Edit the part of adding pose vertices into the optimizer as follows. Each pose v
 +const auto pose = Converter::toSE3Quat(pKF->GetPose());
 +const auto& q = pose.rotation();
 +const auto& t = pose.translation();
-+auto v = new cuba::PoseVertex(pKF->mnId, q, t, pKF->mnId == 0);
++auto v = new cuba::PoseVertex(pKF->mnId, q, t, camera, pKF->mnId == 0);
 
 +optimizer->addPoseVertex(v);
 +verticesP.insert(v);
@@ -259,22 +275,15 @@ Edit the part of adding edges with stereo observation as follows.
 +edgesStereo.insert(e);
 ```
 
-**limitation:**  
-Robust kernels are currently not supported (actually `bRobust` is always false in the source code).
+**note:**  
+You can apply robust kernels by adding following codes (actually `bRobust` is always false in the source code).
 
-## Set Camera Parameters
-
-In `cuba::CudaBundleAdjustment`, the camera parameters are the same in all edges (it is assumed obserbations are done by a single camera). Set the camera parameters at first keyframe to optimizer.
-
-```diff
-+// Set camera parameters
-+cuba::CameraParams camera;
-+camera.fx = vpKFs[0]->fx;
-+camera.fy = vpKFs[0]->fy;
-+camera.cx = vpKFs[0]->cx;
-+camera.cy = vpKFs[0]->cy;
-+camera.bf = vpKFs[0]->mbf;
-+optimizer->setCameraPrams(camera);
+```cpp
+if(bRobust)
+{
+    optimizer->setRobustKernels(cuba::RobustKernelType::HUBER, thHuber2D, cuba::EdgeType::MONOCULAR);
+    optimizer->setRobustKernels(cuba::RobustKernelType::HUBER, thHuber3D, cuba::EdgeType::STEREO);	
+}
 ```
 
 ## Optimize and Recover Optimized Data
