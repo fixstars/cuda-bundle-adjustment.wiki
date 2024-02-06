@@ -1,0 +1,323 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 08a8af4..76b2d06 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,14 +38,18 @@ endif()
+ 
+ find_package(Eigen3 3.1.0 REQUIRED)
+ find_package(Pangolin REQUIRED)
++find_package(CUDA REQUIRED)
+ 
+ include_directories(
+ ${PROJECT_SOURCE_DIR}
+ ${PROJECT_SOURCE_DIR}/include
+ ${EIGEN3_INCLUDE_DIR}
+ ${Pangolin_INCLUDE_DIRS}
++${PROJECT_SOURCE_DIR}/Thirdparty/cuda-bundle-adjustment/include
+ )
+ 
++link_directories(${PROJECT_SOURCE_DIR}/Thirdparty/cuda-bundle-adjustment/lib)
++
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/lib)
+ 
+ add_library(${PROJECT_NAME} SHARED
+@@ -76,38 +80,39 @@ ${EIGEN3_LIBS}
+ ${Pangolin_LIBRARIES}
+ ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
+ ${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
++cuda_bundle_adjustment
+ )
+ 
+ # Build examples
+ 
+-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/RGB-D)
+-
+-add_executable(rgbd_tum
+-Examples/RGB-D/rgbd_tum.cc)
+-target_link_libraries(rgbd_tum ${PROJECT_NAME})
+-
++#set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/RGB-D)
++#
++#add_executable(rgbd_tum
++#Examples/RGB-D/rgbd_tum.cc)
++#target_link_libraries(rgbd_tum ${PROJECT_NAME})
++#
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/Stereo)
+ 
+-add_executable(stereo_kitti
++cuda_add_executable(stereo_kitti
+ Examples/Stereo/stereo_kitti.cc)
+ target_link_libraries(stereo_kitti ${PROJECT_NAME})
+-
+-add_executable(stereo_euroc
+-Examples/Stereo/stereo_euroc.cc)
+-target_link_libraries(stereo_euroc ${PROJECT_NAME})
+-
+-
+-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/Monocular)
+-
+-add_executable(mono_tum
+-Examples/Monocular/mono_tum.cc)
+-target_link_libraries(mono_tum ${PROJECT_NAME})
+-
+-add_executable(mono_kitti
+-Examples/Monocular/mono_kitti.cc)
+-target_link_libraries(mono_kitti ${PROJECT_NAME})
+-
+-add_executable(mono_euroc
+-Examples/Monocular/mono_euroc.cc)
+-target_link_libraries(mono_euroc ${PROJECT_NAME})
++#
++#add_executable(stereo_euroc
++#Examples/Stereo/stereo_euroc.cc)
++#target_link_libraries(stereo_euroc ${PROJECT_NAME})
++#
++#
++#set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/Monocular)
++#
++#add_executable(mono_tum
++#Examples/Monocular/mono_tum.cc)
++#target_link_libraries(mono_tum ${PROJECT_NAME})
++#
++#add_executable(mono_kitti
++#Examples/Monocular/mono_kitti.cc)
++#target_link_libraries(mono_kitti ${PROJECT_NAME})
++#
++#add_executable(mono_euroc
++#Examples/Monocular/mono_euroc.cc)
++#target_link_libraries(mono_euroc ${PROJECT_NAME})
+ 
+diff --git a/src/Optimizer.cc b/src/Optimizer.cc
+index 83d9264..1307b26 100644
+--- a/src/Optimizer.cc
++++ b/src/Optimizer.cc
+@@ -27,6 +27,7 @@
+ #include "Thirdparty/g2o/g2o/core/robust_kernel_impl.h"
+ #include "Thirdparty/g2o/g2o/solvers/linear_solver_dense.h"
+ #include "Thirdparty/g2o/g2o/types/types_seven_dof_expmap.h"
++#include <cuda_bundle_adjustment.h>
+ 
+ #include<Eigen/StdVector>
+ 
+@@ -52,18 +53,19 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+     vector<bool> vbNotIncludedMP;
+     vbNotIncludedMP.resize(vpMP.size());
+ 
+-    g2o::SparseOptimizer optimizer;
+-    g2o::BlockSolver_6_3::LinearSolverType * linearSolver;
+-
+-    linearSolver = new g2o::LinearSolverEigen<g2o::BlockSolver_6_3::PoseMatrixType>();
+-
+-    g2o::BlockSolver_6_3 * solver_ptr = new g2o::BlockSolver_6_3(linearSolver);
+-
+-    g2o::OptimizationAlgorithmLevenberg* solver = new g2o::OptimizationAlgorithmLevenberg(solver_ptr);
+-    optimizer.setAlgorithm(solver);
++    auto optimizer = cuba::CudaBundleAdjustment::create();
++    std::set<cuba::PoseVertex*> verticesP;
++    std::set<cuba::LandmarkVertex*> verticesL;
++    std::set<cuba::MonoEdge*> edgesMono;
++    std::set<cuba::StereoEdge*> edgesStereo;
+ 
+-    if(pbStopFlag)
+-        optimizer.setForceStopFlag(pbStopFlag);
++    // Set camera parameters
++    cuba::CameraParams camera;
++    camera.fx = vpKFs[0]->fx;
++    camera.fy = vpKFs[0]->fy;
++    camera.cx = vpKFs[0]->cx;
++    camera.cy = vpKFs[0]->cy;
++    camera.bf = vpKFs[0]->mbf;
+ 
+     long unsigned int maxKFid = 0;
+ 
+@@ -73,11 +75,15 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+         KeyFrame* pKF = vpKFs[i];
+         if(pKF->isBad())
+             continue;
+-        g2o::VertexSE3Expmap * vSE3 = new g2o::VertexSE3Expmap();
+-        vSE3->setEstimate(Converter::toSE3Quat(pKF->GetPose()));
+-        vSE3->setId(pKF->mnId);
+-        vSE3->setFixed(pKF->mnId==0);
+-        optimizer.addVertex(vSE3);
++
++        const auto pose = Converter::toSE3Quat(pKF->GetPose());
++        const auto& q = pose.rotation();
++        const auto& t = pose.translation();
++        auto v = new cuba::PoseVertex(pKF->mnId, q, t, camera, pKF->mnId == 0);
++        
++        optimizer->addPoseVertex(v);
++        verticesP.insert(v);
++
+         if(pKF->mnId>maxKFid)
+             maxKFid=pKF->mnId;
+     }
+@@ -91,12 +97,13 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+         MapPoint* pMP = vpMP[i];
+         if(pMP->isBad())
+             continue;
+-        g2o::VertexSBAPointXYZ* vPoint = new g2o::VertexSBAPointXYZ();
+-        vPoint->setEstimate(Converter::toVector3d(pMP->GetWorldPos()));
+-        const int id = pMP->mnId+maxKFid+1;
+-        vPoint->setId(id);
+-        vPoint->setMarginalized(true);
+-        optimizer.addVertex(vPoint);
++
++        const int id = pMP->mnId + maxKFid + 1;
++        const auto Xw = Converter::toVector3d(pMP->GetWorldPos());
++        auto v = new cuba::LandmarkVertex(id, Xw);
++        
++        optimizer->addLandmarkVertex(v);
++        verticesL.insert(v);
+ 
+        const map<KeyFrame*,size_t> observations = pMP->GetObservations();
+ 
+@@ -115,66 +122,34 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+ 
+             if(pKF->mvuRight[mit->second]<0)
+             {
+-                Eigen::Matrix<double,2,1> obs;
+-                obs << kpUn.pt.x, kpUn.pt.y;
+-
+-                g2o::EdgeSE3ProjectXYZ* e = new g2o::EdgeSE3ProjectXYZ();
+-
+-                e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+-                e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+-                e->setMeasurement(obs);
+-                const float &invSigma2 = pKF->mvInvLevelSigma2[kpUn.octave];
+-                e->setInformation(Eigen::Matrix2d::Identity()*invSigma2);
+-
+-                if(bRobust)
+-                {
+-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+-                    e->setRobustKernel(rk);
+-                    rk->setDelta(thHuber2D);
+-                }
+-
+-                e->fx = pKF->fx;
+-                e->fy = pKF->fy;
+-                e->cx = pKF->cx;
+-                e->cy = pKF->cy;
+-
+-                optimizer.addEdge(e);
++                const float u = kpUn.pt.x;
++                const float v = kpUn.pt.y;
++                const float invSigma2 = pKF->mvInvLevelSigma2[kpUn.octave];
++                auto vertexP = optimizer->poseVertex(pKF->mnId);
++                auto vertexL = optimizer->landmarkVertex(id);
++                auto e = new cuba::MonoEdge({ u, v }, invSigma2, vertexP, vertexL);
++
++                optimizer->addMonocularEdge(e);
++                edgesMono.insert(e);
+             }
+             else
+             {
+-                Eigen::Matrix<double,3,1> obs;
+-                const float kp_ur = pKF->mvuRight[mit->second];
+-                obs << kpUn.pt.x, kpUn.pt.y, kp_ur;
+-
+-                g2o::EdgeStereoSE3ProjectXYZ* e = new g2o::EdgeStereoSE3ProjectXYZ();
+-
+-                e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id)));
+-                e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(pKF->mnId)));
+-                e->setMeasurement(obs);
+-                const float &invSigma2 = pKF->mvInvLevelSigma2[kpUn.octave];
+-                Eigen::Matrix3d Info = Eigen::Matrix3d::Identity()*invSigma2;
+-                e->setInformation(Info);
+-
+-                if(bRobust)
+-                {
+-                    g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+-                    e->setRobustKernel(rk);
+-                    rk->setDelta(thHuber3D);
+-                }
+-
+-                e->fx = pKF->fx;
+-                e->fy = pKF->fy;
+-                e->cx = pKF->cx;
+-                e->cy = pKF->cy;
+-                e->bf = pKF->mbf;
+-
+-                optimizer.addEdge(e);
++                const float u = kpUn.pt.x;
++                const float v = kpUn.pt.y;
++                const float ur = pKF->mvuRight[mit->second];
++                const float invSigma2 = pKF->mvInvLevelSigma2[kpUn.octave];
++                auto vertexP = optimizer->poseVertex(pKF->mnId);
++                auto vertexL = optimizer->landmarkVertex(id);
++                auto e = new cuba::StereoEdge({ u, v, ur }, invSigma2, vertexP, vertexL);
++
++                optimizer->addStereoEdge(e);
++                edgesStereo.insert(e);
+             }
+         }
+ 
+         if(nEdges==0)
+         {
+-            optimizer.removeVertex(vPoint);
++            optimizer->removeLandmarkVertex(v);
+             vbNotIncludedMP[i]=true;
+         }
+         else
+@@ -184,8 +159,8 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+     }
+ 
+     // Optimize!
+-    optimizer.initializeOptimization();
+-    optimizer.optimize(nIterations);
++    optimizer->initialize();
++    optimizer->optimize(nIterations);
+ 
+     // Recover optimized data
+ 
+@@ -195,16 +170,16 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+         KeyFrame* pKF = vpKFs[i];
+         if(pKF->isBad())
+             continue;
+-        g2o::VertexSE3Expmap* vSE3 = static_cast<g2o::VertexSE3Expmap*>(optimizer.vertex(pKF->mnId));
+-        g2o::SE3Quat SE3quat = vSE3->estimate();
++        auto v = optimizer->poseVertex(pKF->mnId);
++        const g2o::SE3Quat estimate(v->q, v->t);
+         if(nLoopKF==0)
+         {
+-            pKF->SetPose(Converter::toCvMat(SE3quat));
++            pKF->SetPose(Converter::toCvMat(estimate));
+         }
+         else
+         {
+             pKF->mTcwGBA.create(4,4,CV_32F);
+-            Converter::toCvMat(SE3quat).copyTo(pKF->mTcwGBA);
++            Converter::toCvMat(estimate).copyTo(pKF->mTcwGBA);
+             pKF->mnBAGlobalForKF = nLoopKF;
+         }
+     }
+@@ -219,21 +194,27 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
+ 
+         if(pMP->isBad())
+             continue;
+-        g2o::VertexSBAPointXYZ* vPoint = static_cast<g2o::VertexSBAPointXYZ*>(optimizer.vertex(pMP->mnId+maxKFid+1));
++        auto v = optimizer->landmarkVertex(pMP->mnId + maxKFid + 1);
+ 
+         if(nLoopKF==0)
+         {
+-            pMP->SetWorldPos(Converter::toCvMat(vPoint->estimate()));
++            pMP->SetWorldPos(Converter::toCvMat(v->Xw));
+             pMP->UpdateNormalAndDepth();
+         }
+         else
+         {
+             pMP->mPosGBA.create(3,1,CV_32F);
+-            Converter::toCvMat(vPoint->estimate()).copyTo(pMP->mPosGBA);
++            Converter::toCvMat(v->Xw).copyTo(pMP->mPosGBA);
+             pMP->mnBAGlobalForKF = nLoopKF;
+         }
+     }
+ 
++	for (auto v : verticesP) delete v;
++	for (auto v : verticesL) delete v;
++	for (auto e : edgesMono) delete e;
++	for (auto e : edgesStereo) delete e;
++	
++	optimizer->clear();
+ }
+ 
+ int Optimizer::PoseOptimization(Frame *pFrame)
